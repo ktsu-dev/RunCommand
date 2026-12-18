@@ -3,6 +3,7 @@
 namespace ktsu.RunCommand;
 
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 
 internal sealed class AsyncProcessStreamReader(Process process, OutputHandler outputHandler) : IDisposable
@@ -211,12 +212,9 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 
 				// A read can have failed between the wait ending and the delivery stopping. That
 				// failure is the handler's own, so it is reported rather than abandoned with the rest.
-				foreach (Task read in new[] { outputTask, errorTask })
+				foreach (Task read in new[] { outputTask, errorTask }.Where(read => read.IsFaulted || read.IsCanceled))
 				{
-					if (read.IsFaulted || read.IsCanceled)
-					{
-						await read.ConfigureAwait(false);
-					}
+					await read.ConfigureAwait(false);
 				}
 
 				return true;
