@@ -3,6 +3,7 @@
 namespace ktsu.RunCommand;
 
 using System.Diagnostics;
+using System.Linq;
 using System.Threading;
 
 internal sealed class AsyncProcessStreamReader(Process process, OutputHandler outputHandler) : IDisposable
@@ -19,6 +20,22 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 	// this the standard output and standard error delegates ran inside each other on two thread-pool
 	// threads, and a caller sharing one List<T> or StringBuilder between them lost lines silently.
 	private readonly Lock deliveryLock = new();
+
+	// Set, under deliveryLock, once the run stops waiting for end of stream after the command has
+	// exited. A read that is still pending then delivers nothing more, so the handler is never called
+	// after the run has completed it.
+	private bool stoppedDelivering;
+
+	// The Stopwatch timestamp of when a chunk last arrived or a handler last returned, and how many
+	// handlers are running now. Together they say whether the pipes have gone quiet.
+	private long lastActivity = Stopwatch.GetTimestamp();
+	private int handlersRunning;
+
+	/// <summary>
+	/// How long both pipes must stay quiet, once the command has exited, before the run stops waiting
+	/// for end of stream.
+	/// </summary>
+	internal static TimeSpan QuietPeriodAfterExit { get; } = TimeSpan.FromMilliseconds(500);
 
 	// Read the raw pipes with the caller's encoding rather than through
 	// process.StandardOutput/StandardError. Process builds those StreamReaders with byte-order-mark
@@ -60,9 +77,18 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 	/// of stream after a kill therefore waits on something that may never happen, which left a
 	/// cancelled call hanging indefinitely.
 	/// </para>
+	/// <para>
+	/// End of stream can be just as far away when nobody cancels. A background descendant that
+	/// inherited the handles keeps the pipes open after the command itself has exited, for as long as
+	/// it lives: a build server, a daemon, any <c>cmd &amp;</c> in a script. So once
+	/// <paramref name="exited"/> completes, the reads are given until the pipes have been quiet for
+	/// <see cref="QuietPeriodAfterExit"/> and are then abandoned too. Quiet rather than a fixed delay,
+	/// so a slow handler still gets everything the command wrote before it exited.
+	/// </para>
 	/// </remarks>
+	/// <param name="exited">Completes when the command has exited.</param>
 	/// <param name="cancellationToken">The token the caller cancelled the run with.</param>
-	internal async Task Start(CancellationToken cancellationToken)
+	internal async Task Start(Task exited, CancellationToken cancellationToken)
 	{
 		// Continuations run asynchronously because the token's registration completes this source
 		// from inside CancellationTokenSource.Cancel(). Run synchronously, they took the whole
@@ -82,7 +108,63 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 		// stopping at exit plus a final read silently dropped everything past the first few kilobytes.
 		Task outputTask = ReadToEnd(outputStream, outputBuffer, outputHandler.HandleStandardOutputData, isStandardOutput: true);
 		Task errorTask = ReadToEnd(errorStream, errorBuffer, outputHandler.HandleStandardErrorData, isStandardOutput: false);
-		_ = await DrainOrAbandon(outputTask, errorTask, cancelled).ConfigureAwait(false);
+		using CancellationTokenSource stopWatching = new();
+		Task quietAfterExit = WaitUntilQuietAfterExit(exited, stopWatching.Token);
+
+		try
+		{
+			_ = await DrainOrAbandon(outputTask, errorTask, cancelled, quietAfterExit, StopDelivering).ConfigureAwait(false);
+		}
+		finally
+		{
+			await stopWatching.CancelAsync().ConfigureAwait(false);
+			_ = quietAfterExit.ContinueWith(
+				static watcher => _ = watcher.Exception,
+				CancellationToken.None,
+				TaskContinuationOptions.ExecuteSynchronously,
+				TaskScheduler.Default);
+		}
+	}
+
+	/// <summary>
+	/// Completes once the command has exited and neither pipe has delivered anything, nor had a
+	/// handler running, for <see cref="QuietPeriodAfterExit"/>.
+	/// </summary>
+	/// <param name="exited">Completes when the command has exited.</param>
+	/// <param name="cancellationToken">Stops the watch once the reads no longer need it.</param>
+	private async Task WaitUntilQuietAfterExit(Task exited, CancellationToken cancellationToken)
+	{
+		await exited.ConfigureAwait(false);
+
+		// What the command wrote before exiting is still being read, so the quiet period starts at
+		// exit at the earliest.
+		_ = Interlocked.Exchange(ref lastActivity, Stopwatch.GetTimestamp());
+
+		long quietPeriod = (long)QuietPeriodAfterExit.TotalMilliseconds;
+
+		while (true)
+		{
+			long quietFor = (Stopwatch.GetTimestamp() - Interlocked.Read(ref lastActivity)) * 1000 / Stopwatch.Frequency;
+
+			if (Volatile.Read(ref handlersRunning) == 0 && quietFor >= quietPeriod)
+			{
+				return;
+			}
+
+			await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, quietPeriod - quietFor)), cancellationToken).ConfigureAwait(false);
+		}
+	}
+
+	/// <summary>
+	/// Makes reads that are still pending deliver nothing more, once a chunk being delivered now has
+	/// been handed over.
+	/// </summary>
+	private void StopDelivering()
+	{
+		lock (deliveryLock)
+		{
+			stoppedDelivering = true;
+		}
 	}
 
 	/// <summary>
@@ -92,16 +174,21 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 	/// A read that fails stops draining its pipe, so the command blocks as soon as it fills that
 	/// pipe, and never closes the other one either. Waiting for the other read to finish would then
 	/// wait forever, so the first failure is thrown straight away, leaving the other read abandoned.
+	/// <para>
+	/// The command having exited and its pipes having gone quiet ends the wait as well. The reads are
+	/// abandoned then because a descendant still holds the pipes, not because anything went wrong.
+	/// </para>
 	/// </remarks>
 	/// <returns>
-	/// <see langword="true"/> when both reads finished, so the caller may carry on;
-	/// <see langword="false"/> when cancellation won and the reads were abandoned.
+	/// <see langword="true"/> when both reads finished, or the pipes went quiet after the command
+	/// exited, so the caller may carry on; <see langword="false"/> when cancellation won and the reads
+	/// were abandoned.
 	/// </returns>
-	private static async Task<bool> DrainOrAbandon(Task outputTask, Task errorTask, Task cancelled)
+	private static async Task<bool> DrainOrAbandon(Task outputTask, Task errorTask, Task cancelled, Task quietAfterExit, Action stopDelivering)
 	{
-		List<Task> pending = [outputTask, errorTask, cancelled];
+		List<Task> pending = [outputTask, errorTask, cancelled, quietAfterExit];
 
-		while (pending.Count > 1)
+		while (pending.Contains(outputTask) || pending.Contains(errorTask))
 		{
 			Task finished = await Task.WhenAny(pending).ConfigureAwait(false);
 
@@ -111,13 +198,21 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 				return false;
 			}
 
+			if (ReferenceEquals(finished, quietAfterExit) && finished.Status == TaskStatus.RanToCompletion)
+			{
+				await StopAfterQuiet(outputTask, errorTask, stopDelivering).ConfigureAwait(false);
+				return true;
+			}
+
 			// Canceled counts as a failure too. A handler that throws OperationCanceledException (its
 			// own token's ThrowIfCancellationRequested, or a call it awaited timing out) ends its read
 			// Canceled rather than Faulted. Taken for a clean finish, that read stopped draining its
 			// pipe while the loop went on waiting for the other one, so the run either reported
 			// success or hung on a command blocked writing. Cancellation from the caller's own token
 			// arrives through `cancelled` above, never through a read.
-			if (finished.IsFaulted || finished.IsCanceled)
+			// The watch for quiet after exit only fails or is cancelled once this call is done with
+			// it, so it is simply dropped then.
+			if (!ReferenceEquals(finished, quietAfterExit) && (finished.IsFaulted || finished.IsCanceled))
 			{
 				Abandon(outputTask, errorTask);
 
@@ -130,6 +225,25 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 		}
 
 		return true;
+	}
+
+	/// <summary>
+	/// Stops waiting for end of stream once the command has exited and its pipes have gone quiet.
+	/// </summary>
+	/// <param name="outputTask">The standard output read.</param>
+	/// <param name="errorTask">The standard error read.</param>
+	/// <param name="stopDelivering">Makes pending reads deliver nothing more.</param>
+	private static async Task StopAfterQuiet(Task outputTask, Task errorTask, Action stopDelivering)
+	{
+		stopDelivering();
+		Abandon(outputTask, errorTask);
+
+		// A read can have failed between the wait ending and the delivery stopping. That failure is
+		// the handler's own, so it is reported rather than abandoned with the rest.
+		foreach (Task read in new[] { outputTask, errorTask }.Where(read => read.IsFaulted || read.IsCanceled))
+		{
+			await read.ConfigureAwait(false);
+		}
 	}
 
 	/// <summary>
@@ -168,9 +282,23 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 
 			if (data.Length > 0 && onData is not null)
 			{
-				lock (deliveryLock)
+				_ = Interlocked.Increment(ref handlersRunning);
+				_ = Interlocked.Exchange(ref lastActivity, Stopwatch.GetTimestamp());
+
+				try
 				{
-					onData(data);
+					lock (deliveryLock)
+					{
+						if (!stoppedDelivering)
+						{
+							onData(data);
+						}
+					}
+				}
+				finally
+				{
+					_ = Interlocked.Exchange(ref lastActivity, Stopwatch.GetTimestamp());
+					_ = Interlocked.Decrement(ref handlersRunning);
 				}
 			}
 		});

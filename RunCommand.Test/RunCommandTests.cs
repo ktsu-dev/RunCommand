@@ -792,6 +792,75 @@ public class RunCommandTests
 		await Assert.ThrowsAsync<OperationCanceledException>(() => execution).ConfigureAwait(false);
 	}
 
+	/// <summary>
+	/// Returns a command that prints <c>x</c>, starts a background child that inherits its output
+	/// handles and lives for 30 seconds, and exits with code 3 without waiting for it.
+	/// </summary>
+	private static (string FileName, string[] Arguments) GetExitLeavingABackgroundChildCommand() =>
+		RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+			? ("cmd", ["/c", "echo x& start /b powershell -NoProfile -NonInteractive -Command Start-Sleep 30& exit /b 3"])
+			: ("sh", ["-c", "echo x; sleep 30 & exit 3"]);
+
+	[TestMethod]
+	public async Task ExecuteAsyncShouldReturnWhenTheCommandExitsLeavingABackgroundChildHoldingTheOutputPipe()
+	{
+		(string fileName, string[] arguments) = GetExitLeavingABackgroundChildCommand();
+		List<string> output = [];
+
+		// No token: nothing but the command's own exit can end this call. The background child keeps
+		// both pipes open for 30 seconds after that, so waiting for end of stream waits for it.
+		Task<int> execution = RunCommand.ExecuteAsync(
+			fileName,
+			arguments,
+			new LineOutputHandler(onStandardOutput: output.Add),
+			new CommandOptions { StandardInput = StandardInputMode.Closed });
+
+		// Bounded rather than a bare await, so that a hang fails this test instead of the run.
+		Task finished = await Task.WhenAny(execution, Task.Delay(TimeSpan.FromSeconds(15))).ConfigureAwait(false);
+
+		Assert.AreSame(
+			execution,
+			finished,
+			"Expected the call to return once the command exited, not when its background child released the pipe.");
+
+		Assert.AreEqual(3, await execution.ConfigureAwait(false), "Expected the command's own exit code.");
+		Assert.AreEqual("x", string.Concat(output).Trim(), "Expected the output the command wrote before exiting.");
+	}
+
+	[TestMethod]
+	public async Task ExecuteAsyncShouldDeliverAllOutputToASlowHandlerWhenABackgroundChildHoldsTheOutputPipe()
+	{
+		if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+		{
+			Assert.Inconclusive("Uses sh and seq. The drain this covers is in platform independent code, so the other legs cover it.");
+		}
+
+		List<string> lines = [];
+
+		// The command exits with up to a pipe's worth of output still unread, and the handler takes
+		// longer over it than the quiet period lasts. Stopping a fixed time after exit would cut it short.
+		Task<int> execution = RunCommand.ExecuteAsync(
+			"sh",
+			["-c", "seq 1 20000; sleep 30 &"],
+			new LineOutputHandler(
+				onStandardOutput: line =>
+				{
+					lines.Add(line);
+					if (lines.Count % 1000 == 0)
+					{
+						Thread.Sleep(100);
+					}
+				}),
+			new CommandOptions { StandardInput = StandardInputMode.Closed });
+
+		Task finished = await Task.WhenAny(execution, Task.Delay(TimeSpan.FromSeconds(25))).ConfigureAwait(false);
+
+		Assert.AreSame(execution, finished, "Expected the call to return before the background child released the pipe.");
+		Assert.AreEqual(0, await execution.ConfigureAwait(false));
+		Assert.HasCount(20000, lines, "Expected every line the command wrote before exiting.");
+		Assert.AreEqual("20000", lines[^1].Trim());
+	}
+
 	[TestMethod]
 	public async Task ExecuteAsyncShouldStartTheProcessInTheGivenWorkingDirectory()
 	{
