@@ -2,6 +2,9 @@
 
 Changes since v1.9.5:
 
+- Move the quiet-after-exit stop into its own method (Claude)
+- Filter the failed reads with Where (Claude)
+- Return once the command exits even if a background child holds the output pipes [patch] (Claude)
 - ci: call the shared Update SDKs workflow instead of the inline script (#157) (matt-edmondson)
 - Split RunCommandTests by area so the test project builds again [patch] (#154) (matt-edmondson)
 - Never resolve a bare name to a batch file on the overlay PATH [patch] (#140) (matt-edmondson)
