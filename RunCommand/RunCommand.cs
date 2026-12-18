@@ -651,7 +651,9 @@ public static class RunCommand
 
 				try
 				{
-					await outputReader.Start(cancellationToken).ConfigureAwait(false);
+					// The exit is watched separately from the reads, because a background descendant
+					// can hold the pipes open long after the command itself has exited.
+					await outputReader.Start(process.WaitForExitAsync(CancellationToken.None), cancellationToken).ConfigureAwait(false);
 				}
 				catch
 				{

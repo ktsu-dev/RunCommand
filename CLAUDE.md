@@ -155,6 +155,14 @@ A process can exit with tens of kilobytes still in the pipe, so stopping at exit
 read is raced against the caller's cancellation token, so a descendant that keeps the pipe open
 cannot hang a cancelled call.
 
+It cannot hang an uncancelled call either. A background descendant (`cmd &`, a build server, a
+daemon) inherits the handles and keeps the pipes open after the command itself exits, so end of
+stream may never come. `RunAsync` therefore hands the reader the command's exit, and once the
+command has exited and both pipes have been quiet for `QuietPeriodAfterExit` (500 ms, with no
+handler running) the reads are abandoned and the call returns the exit code. The period is measured
+from the last chunk rather than from exit, so a slow handler still receives everything the command
+wrote before exiting. Abandoned reads deliver nothing further, so no handler runs after `Complete`.
+
 A read that fails (the handler throws, or a strict `Encoding` rejects the bytes) stops draining its
 pipe, so the command blocks as soon as that pipe fills and never exits. The reader therefore throws
 the first failure without waiting for the other stream, and `RunAsync` kills the process tree
