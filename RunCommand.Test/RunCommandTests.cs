@@ -857,7 +857,7 @@ public class RunCommandTests
 
 		Assert.AreSame(execution, finished, "Expected the call to return before the background child released the pipe.");
 		Assert.AreEqual(0, await execution.ConfigureAwait(false));
-		Assert.AreEqual(20000, lines.Count, "Expected every line the command wrote before exiting.");
+		Assert.HasCount(20000, lines, "Expected every line the command wrote before exiting.");
 		Assert.AreEqual("20000", lines[^1].Trim());
 	}
 

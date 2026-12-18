@@ -198,25 +198,9 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 				return false;
 			}
 
-			if (ReferenceEquals(finished, quietAfterExit))
+			if (ReferenceEquals(finished, quietAfterExit) && finished.Status == TaskStatus.RanToCompletion)
 			{
-				if (finished.Status != TaskStatus.RanToCompletion)
-				{
-					// The watch only stops early when this call is already done with it.
-					_ = pending.Remove(finished);
-					continue;
-				}
-
-				stopDelivering();
-				Abandon(outputTask, errorTask);
-
-				// A read can have failed between the wait ending and the delivery stopping. That
-				// failure is the handler's own, so it is reported rather than abandoned with the rest.
-				foreach (Task read in new[] { outputTask, errorTask }.Where(read => read.IsFaulted || read.IsCanceled))
-				{
-					await read.ConfigureAwait(false);
-				}
-
+				await StopAfterQuiet(outputTask, errorTask, stopDelivering).ConfigureAwait(false);
 				return true;
 			}
 
@@ -226,7 +210,9 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 			// pipe while the loop went on waiting for the other one, so the run either reported
 			// success or hung on a command blocked writing. Cancellation from the caller's own token
 			// arrives through `cancelled` above, never through a read.
-			if (finished.IsFaulted || finished.IsCanceled)
+			// The watch for quiet after exit only fails or is cancelled once this call is done with
+			// it, so it is simply dropped then.
+			if (!ReferenceEquals(finished, quietAfterExit) && (finished.IsFaulted || finished.IsCanceled))
 			{
 				Abandon(outputTask, errorTask);
 
@@ -239,6 +225,25 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 		}
 
 		return true;
+	}
+
+	/// <summary>
+	/// Stops waiting for end of stream once the command has exited and its pipes have gone quiet.
+	/// </summary>
+	/// <param name="outputTask">The standard output read.</param>
+	/// <param name="errorTask">The standard error read.</param>
+	/// <param name="stopDelivering">Makes pending reads deliver nothing more.</param>
+	private static async Task StopAfterQuiet(Task outputTask, Task errorTask, Action stopDelivering)
+	{
+		stopDelivering();
+		Abandon(outputTask, errorTask);
+
+		// A read can have failed between the wait ending and the delivery stopping. That failure is
+		// the handler's own, so it is reported rather than abandoned with the rest.
+		foreach (Task read in new[] { outputTask, errorTask }.Where(read => read.IsFaulted || read.IsCanceled))
+		{
+			await read.ConfigureAwait(false);
+		}
 	}
 
 	/// <summary>
