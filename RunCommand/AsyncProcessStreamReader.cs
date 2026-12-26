@@ -21,9 +21,11 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 	// threads, and a caller sharing one List<T> or StringBuilder between them lost lines silently.
 	private readonly Lock deliveryLock = new();
 
-	// Set, under deliveryLock, once the run stops waiting for end of stream after the command has
-	// exited. A read that is still pending then delivers nothing more, so the handler is never called
-	// after the run has completed it.
+	// Set, under deliveryLock, once the run stops waiting for end of stream: after the command has
+	// exited and its pipes have gone quiet, when the caller cancels, or when one read fails. A read
+	// that is still pending then delivers nothing more, so the handler is never called after the run
+	// has completed it. Taking the lock to set it also waits out a delivery already in progress, so
+	// the run never returns or throws while one of the handler's actions is still running.
 	private bool stoppedDelivering;
 
 	// The Stopwatch timestamp of when a chunk last arrived or a handler last returned, and how many
@@ -194,6 +196,10 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 
 			if (ReferenceEquals(finished, cancelled))
 			{
+				// Waits for a chunk being delivered now before the run throws. Without it the caller's
+				// catch block, or the next run on the same handler, ran alongside an action still
+				// writing to whatever the two share.
+				stopDelivering();
 				Abandon(outputTask, errorTask);
 				return false;
 			}
@@ -214,6 +220,9 @@ internal sealed class AsyncProcessStreamReader(Process process, OutputHandler ou
 			// it, so it is simply dropped then.
 			if (!ReferenceEquals(finished, quietAfterExit) && (finished.IsFaulted || finished.IsCanceled))
 			{
+				// The other stream's action may be running now. It is waited for, and nothing is
+				// delivered after it, for the same reason as on cancellation.
+				stopDelivering();
 				Abandon(outputTask, errorTask);
 
 				// Awaited rather than inspected so that the handler's exception, or a decode error
