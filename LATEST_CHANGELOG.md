@@ -2,6 +2,7 @@
 
 Changes since v1.9.5:
 
+- Wait for a running output action before a cancelled or failed run throws [patch] (Claude)
 - Move the quiet-after-exit stop into its own method (Claude)
 - Filter the failed reads with Where (Claude)
 - Return once the command exits even if a background child holds the output pipes [patch] (Claude)
