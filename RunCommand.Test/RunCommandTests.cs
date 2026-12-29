@@ -1374,6 +1374,7 @@ public class RunCommandTests
 		Assert.AreEqual(0, exitCode);
 		Assert.AreSequenceEqual(ExpectedDone, output, "Expected standard output to be delivered in full.");
 
+		File.AppendAllText(Path.Combine(Environment.GetEnvironmentVariable("GITHUB_WORKSPACE")!, "cpu.txt"), $"{used.TotalMilliseconds:F0}\n");
 		return used.TotalMilliseconds;
 	}
 

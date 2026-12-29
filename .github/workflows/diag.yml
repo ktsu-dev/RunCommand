@@ -1,0 +1,33 @@
+name: diag
+on:
+  push:
+    branches: [claude/diag-macos]
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+      - run: dotnet build RunCommand.Test -c Release
+      - name: healthy
+        run: |
+          set +e
+          for i in 1 2 3 4 5 6 7 8; do dotnet exec RunCommand.Test/bin/Release/net10.0/ktsu.RunCommand.Test.dll > out.txt 2>&1; echo "run $i exit $?"; done
+          sort -n cpu.txt | tr '\n' ' '
+      - name: spinning reader must fail
+        run: |
+          rm -f cpu.txt
+          perl -0pi -e 's/while \(\(charsRead = await reader\.ReadAsync\(buffer, 0, buffer\.Length\)\.ConfigureAwait\(false\)\) > 0\)\n\t\t\{/long started = System.Diagnostics.Stopwatch.GetTimestamp();\n\t\twhile (true)\n\t\t{\n\t\t\tcharsRead = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false);\n\t\t\tif (charsRead <= 0) { if ((System.Diagnostics.Stopwatch.GetTimestamp() - started) > 2 * System.Diagnostics.Stopwatch.Frequency) { break; } continue; }/' RunCommand/AsyncProcessStreamReader.cs
+          git diff --stat; dotnet build RunCommand.Test -c Release -p:TreatWarningsAsErrors=false -p:EnforceCodeStyleInBuild=false
+          set +e
+          dotnet exec RunCommand.Test/bin/Release/net10.0/ktsu.RunCommand.Test.dll --filter "Name~ShouldNotSpin" | tail -30
+          cat cpu.txt | tr '\n' ' '
