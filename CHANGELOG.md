@@ -2,6 +2,7 @@
 
 Changes since v1.9.5:
 
+- Settle the spin test on one quiet run, not on every run being quiet (Claude)
 - Wait for a running output action before a cancelled or failed run throws [patch] (Claude)
 - Move the quiet-after-exit stop into its own method (Claude)
 - Filter the failed reads with Where (Claude)
