@@ -1327,6 +1327,31 @@ public class RunCommandTests
 		// keeps reading a stream after end of stream gets 0 back straight away every time, so it
 		// spins on a core for the whole run instead of waiting.
 		const int runMilliseconds = 2000;
+
+		// This is process-wide CPU, which is why the test opts out of running alongside the others.
+		// A spinning reader costs at least a full core for the whole run, so half of the run is
+		// well short of a spin.
+		const int spinMilliseconds = runMilliseconds / 2;
+
+		// The test host's own work, such as recompiling what the tests before this one made hot, is in
+		// that figure too, and on a loaded machine it alone has passed half of a run. That work comes
+		// and goes, while a reader that spins does so on every run, so one quiet run settles it.
+		const int maximumRuns = 3;
+		List<double> used = [];
+
+		while (used.Count < maximumRuns && !used.Exists(milliseconds => milliseconds < spinMilliseconds))
+		{
+			used.Add(await MeasureCpuWhileACommandThatClosedItsOutputRuns(runMilliseconds).ConfigureAwait(false));
+		}
+
+		Assert.IsLessThan(
+			spinMilliseconds,
+			used.Min(),
+			$"Expected the reader to wait rather than spin, but the process used {string.Join(", ", used.Select(milliseconds => $"{milliseconds:F0}"))} ms of CPU during runs of {runMilliseconds} ms.");
+	}
+
+	private static async Task<double> MeasureCpuWhileACommandThatClosedItsOutputRuns(int runMilliseconds)
+	{
 		List<string> output = [];
 
 		using Process self = Process.GetCurrentProcess();
@@ -1349,13 +1374,7 @@ public class RunCommandTests
 		Assert.AreEqual(0, exitCode);
 		Assert.AreSequenceEqual(ExpectedDone, output, "Expected standard output to be delivered in full.");
 
-		// This is process-wide CPU, which is why the test opts out of running alongside the others.
-		// A spinning reader costs at least a full core for the whole run, so half of the run is
-		// clear of the test host's own background work and still well short of a spin.
-		Assert.IsLessThan(
-			runMilliseconds / 2,
-			used.TotalMilliseconds,
-			$"Expected the reader to wait rather than spin, but the process used {used.TotalMilliseconds:F0} ms of CPU during a {runMilliseconds} ms run.");
+		return used.TotalMilliseconds;
 	}
 
 	[TestMethod]
